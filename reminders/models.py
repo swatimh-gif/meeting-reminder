@@ -293,6 +293,7 @@ class ScheduledReminder(models.Model):
         SCHEDULED = 'SCHEDULED', 'Scheduled (Active)'
         DISPATCHED = 'DISPATCHED', 'Dispatched'
         CANCELLED = 'CANCELLED', 'Cancelled'
+        FAILED = 'FAILED', 'Failed'
 
     meeting = models.ForeignKey(Meeting, on_delete=models.CASCADE, related_name='scheduled_reminders')
     channel = models.CharField(max_length=20, choices=Channel.choices)
@@ -321,6 +322,7 @@ class NotificationLog(models.Model):
         RESCHEDULE = 'RESCHEDULE', 'Reschedule Notice'
         REMINDER = 'REMINDER', 'Meeting Reminder'
         SYSTEM = 'SYSTEM', 'System Audit'
+        FAILED = 'FAILED', 'Delivery Failed'
 
     meeting = models.ForeignKey(Meeting, on_delete=models.SET_NULL, null=True, related_name='notification_logs')
     reminder = models.ForeignKey(ScheduledReminder, on_delete=models.SET_NULL, null=True, related_name='logs')

@@ -234,7 +234,10 @@ def sync_reminders_for_meeting(meeting):
                 # Clean up any accidental duplicate rows
                 if existing.count() > 1:
                     existing.exclude(id=reminder.id).delete()
-                if reminder.status != ScheduledReminder.Status.DISPATCHED:
+                if reminder.status not in [
+                    ScheduledReminder.Status.DISPATCHED,
+                    ScheduledReminder.Status.FAILED
+                ]:
                     reminder.offset_label = label
                     reminder.scheduled_time = scheduled_time
                     reminder.status = ScheduledReminder.Status.SCHEDULED
@@ -295,81 +298,126 @@ def format_reminder_payload(channel, meeting, reminder, recipient_role, recipien
 
 def dispatch_reminder_to_both_participants(reminder):
     """
-    Dispatches reminder to BOTH participants via WhatsApp and Gmail.
-    Accurately records DELIVERED or NOT_CONFIGURED status.
+    Dispatch reminders to both participants.
+    Marks DISPATCHED only when all selected deliveries succeed.
     """
     from reminders.models import Meeting, ScheduledReminder, NotificationLog, ReminderSetting
 
     meeting = reminder.meeting
 
-    # SECURITY CHECK: Must be confirmed by both participants
+    # SECURITY CHECK: Both participants must confirm
     if meeting.overall_status != Meeting.OverallStatus.CONFIRMED:
         reminder.status = ScheduledReminder.Status.CANCELLED
-        reminder.dispatch_log = f"BLOCKED: Meeting overall status is {meeting.overall_status} (Both participants must confirm)."
+        reminder.dispatch_log = (
+            f"BLOCKED: Meeting status is {meeting.overall_status}. "
+            "Both participants must confirm."
+        )
         reminder.save()
         return False
 
     settings = ReminderSetting.get_settings()
     now = timezone.now()
-    dispatched_targets = []
 
-    # Participant 1 (Host)
-    if settings.notify_participant1:
-        contact = meeting.p1_phone if reminder.channel == 'WHATSAPP' else meeting.p1_email
-        headline, body = format_reminder_payload(reminder.channel, meeting, reminder, "Host", meeting.p1_name)
-        
+    attempted_count = 0
+    successful_count = 0
+    delivery_results = []
+
+    # Participant details: Host and Client
+    participants = [
+        (
+            settings.notify_participant1,
+            meeting.p1_name,
+            meeting.p1_role,
+            meeting.p1_phone,
+            meeting.p1_email,
+            "Host"
+        ),
+        (
+            settings.notify_participant2,
+            meeting.p2_name,
+            meeting.p2_role,
+            meeting.p2_phone,
+            meeting.p2_email,
+            "Client"
+        )
+    ]
+
+    for enabled, name, role, phone, email, participant_type in participants:
+
+        if not enabled:
+            continue
+
+        attempted_count += 1
+
+        contact = phone if reminder.channel == 'WHATSAPP' else email
+
+        headline, body = format_reminder_payload(
+            reminder.channel,
+            meeting,
+            reminder,
+            participant_type,
+            name
+        )
+
         if reminder.channel == 'WHATSAPP':
             success, log_msg = send_whatsapp_message(contact, body)
-            status = 'DELIVERED' if success else ('NOT_CONFIGURED' if 'NOT_CONFIGURED' in log_msg else 'FAILED')
         else:
             success, log_msg = send_gmail_message(contact, headline, body)
-            status = 'DELIVERED' if success else ('NOT_CONFIGURED' if 'NOT_CONFIGURED' in log_msg else 'FAILED')
+
+        if success:
+            status = 'DELIVERED'
+            successful_count += 1
+        elif 'NOT_CONFIGURED' in log_msg:
+            status = 'NOT_CONFIGURED'
+        else:
+            status = 'FAILED'
 
         NotificationLog.objects.create(
             meeting=meeting,
             reminder=reminder,
             channel=reminder.channel,
             action_type=NotificationLog.ActionType.REMINDER,
-            recipient_name=meeting.p1_name,
-            recipient_role=meeting.p1_role,
+            recipient_name=name,
+            recipient_role=role,
             recipient_contact=contact,
             subject_or_headline=headline,
             content_preview=body[:300] + "...",
             status=status
         )
-        dispatched_targets.append(f"{meeting.p1_name} ({status})")
 
-    # Participant 2 (Client)
-    if settings.notify_participant2:
-        contact = meeting.p2_phone if reminder.channel == 'WHATSAPP' else meeting.p2_email
-        headline, body = format_reminder_payload(reminder.channel, meeting, reminder, "Client", meeting.p2_name)
+        delivery_results.append(f"{name} ({status})")
 
-        if reminder.channel == 'WHATSAPP':
-            success, log_msg = send_whatsapp_message(contact, body)
-            status = 'DELIVERED' if success else ('NOT_CONFIGURED' if 'NOT_CONFIGURED' in log_msg else 'FAILED')
+    # Determine final reminder status
+    if attempted_count > 0 and successful_count == attempted_count:
+
+        reminder.status = ScheduledReminder.Status.DISPATCHED
+        reminder.dispatched_at = now
+        result_message = "All selected deliveries succeeded."
+
+    else:
+
+        reminder.status = ScheduledReminder.Status.FAILED
+        reminder.dispatched_at = None
+
+        if attempted_count == 0:
+            result_message = "No participants were enabled for notification."
         else:
-            success, log_msg = send_gmail_message(contact, headline, body)
-            status = 'DELIVERED' if success else ('NOT_CONFIGURED' if 'NOT_CONFIGURED' in log_msg else 'FAILED')
+            result_message = (
+                f"Delivery incomplete: {successful_count}/{attempted_count} "
+                "selected deliveries succeeded."
+            )
 
-        NotificationLog.objects.create(
-            meeting=meeting,
-            reminder=reminder,
-            channel=reminder.channel,
-            action_type=NotificationLog.ActionType.REMINDER,
-            recipient_name=meeting.p2_name,
-            recipient_role=meeting.p2_role,
-            recipient_contact=contact,
-            subject_or_headline=headline,
-            content_preview=body[:300] + "...",
-            status=status
-        )
-        dispatched_targets.append(f"{meeting.p2_name} ({status})")
+    reminder.dispatch_log = (
+        f"{reminder.channel} reminder: {result_message} "
+        f"Results: {', '.join(delivery_results) or 'No recipients selected'}. "
+        f"Processed at {now.strftime('%Y-%m-%d %H:%M:%S UTC')}"
+    )
 
-    reminder.status = ScheduledReminder.Status.DISPATCHED
-    reminder.dispatched_at = now
-    reminder.dispatch_log = f"Processed {reminder.channel} reminder for: {', '.join(dispatched_targets)} at {now.strftime('%Y-%m-%d %H:%M:%S UTC')}"
     reminder.save()
-    return True
+
+    return reminder.status == ScheduledReminder.Status.DISPATCHED
+
+
 
 
 def run_scheduler_cycle():

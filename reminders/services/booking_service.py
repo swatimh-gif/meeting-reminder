@@ -465,7 +465,7 @@ class ExternalBookingClient:
                     p2_status = Meeting.ParticipantAuth.PENDING
                     overall = Meeting.OverallStatus.PENDING
 
-            meeting, created = Meeting.objects.update_or_create(
+            meeting, created = Meeting.objects.get_or_create(
                 booking_id=item["booking_id"],
                 defaults={
                     "p1_name": item["p1_name"],

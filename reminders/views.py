@@ -485,8 +485,10 @@ def remove_timing_interval(request):
     for m in Meeting.objects.filter(overall_status=Meeting.OverallStatus.CONFIRMED):
         sync_reminders_for_meeting(m)
 
-    messages.success(request, f"Removed timing interval ({minutes_to_remove} minutes).")
-    return redirect('/#settings')
+    messages.success(
+    request,
+    f"Gmail authorization emails processed for {meeting.p1_name} and {meeting.p2_name}. Check notification logs for delivery status."
+)
 
 
 def sync_booking_module_view(request):

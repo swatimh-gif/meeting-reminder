@@ -18,10 +18,11 @@ def is_whatsapp_configured():
 
 
 def is_gmail_configured():
-    """Checks if Gmail / SMTP credentials are configured in environment."""
-    email_user = os.getenv('EMAIL_HOST_USER')
-    email_pass = os.getenv('EMAIL_HOST_PASSWORD')
-    return bool(email_user and email_pass)
+    """Checks Gmail SMTP credentials loaded by Django."""
+    return bool(
+        settings.EMAIL_HOST_USER
+        and settings.EMAIL_HOST_PASSWORD
+    )
 
 
 def send_whatsapp_message(to_phone, message_text):
@@ -55,26 +56,36 @@ def send_whatsapp_message(to_phone, message_text):
 
 def send_gmail_message(to_email, subject, plain_body, html_body=None):
     """
-    Sends Gmail / Email message via Django SMTP if configured.
-    Returns (success: bool, status_message: str).
+    Sends an email through Django SMTP.
+    Returns (success, status_message).
     """
+    if not to_email or not to_email.strip():
+        return False, "FAILED: Recipient email address is missing"
+
     if not is_gmail_configured():
-        return False, "NOT_CONFIGURED: Gmail SMTP credentials (EMAIL_HOST_USER, EMAIL_HOST_PASSWORD) not set in .env"
+        return False, (
+            "NOT_CONFIGURED: Gmail SMTP credentials are missing"
+        )
 
     try:
-        from_email = os.getenv('DEFAULT_FROM_EMAIL', os.getenv('EMAIL_HOST_USER', 'noreply@meetcue.io'))
-        send_mail(
+        sent_count = send_mail(
             subject=subject,
             message=plain_body,
-            from_email=from_email,
-            recipient_list=[to_email],
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            recipient_list=[to_email.strip()],
             html_message=html_body,
             fail_silently=False,
         )
-        return True, "DELIVERED: Sent via Gmail SMTP"
+
+        if sent_count == 1:
+            return True, "SENT: Accepted by Gmail SMTP"
+
+        return False, "FAILED: Email was not accepted by SMTP"
+
     except Exception as e:
-        logger.error(f"Gmail dispatch error: {e}")
+        logger.error("Gmail dispatch error: %s", e)
         return False, f"FAILED: {str(e)}"
+
 
 
 def build_auth_links(meeting, token, base_url):
@@ -168,41 +179,47 @@ def format_authorization_message(meeting, recipient_name, recipient_role, token,
     }
 
 
+
 def send_authorization_requests_to_both(meeting, base_url="http://127.0.0.1:8000"):
     """
-    Dispatches authorization messages to BOTH participants via WhatsApp and Gmail.
-    Records delivery or NOT_CONFIGURED audit logs.
+    Sends Gmail authorization requests separately to both participants.
+    Records each email delivery attempt in NotificationLog.
+    WhatsApp is intentionally disabled for now.
     """
     targets = [
-        ('Host', meeting.p1_name, meeting.p1_phone, meeting.p1_email, meeting.p1_token),
-        ('Client', meeting.p2_name, meeting.p2_phone, meeting.p2_email, meeting.p2_token),
+        ('Host', meeting.p1_name, meeting.p1_email, meeting.p1_token),
+        ('Client', meeting.p2_name, meeting.p2_email, meeting.p2_token),
     ]
 
-    is_reschedule = (meeting.overall_status == Meeting.OverallStatus.RESCHEDULE_REQUESTED)
+    is_reschedule = (
+        meeting.overall_status == Meeting.OverallStatus.RESCHEDULE_REQUESTED
+    )
 
     results = []
-    for role, name, phone, email, token in targets:
-        payload = format_authorization_message(meeting, name, role, token, base_url, is_reschedule=is_reschedule)
 
-        # 1. WhatsApp Dispatch
-        wa_success, wa_status = send_whatsapp_message(phone, payload['whatsapp_text'])
-        wa_log_status = 'DELIVERED' if wa_success else ('NOT_CONFIGURED' if 'NOT_CONFIGURED' in wa_status else 'FAILED')
-        NotificationLog.objects.create(
-            meeting=meeting,
-            channel="WHATSAPP",
-            action_type=NotificationLog.ActionType.AUTH_REQUEST,
-            recipient_name=name,
-            recipient_role=role,
-            recipient_contact=phone,
-            subject_or_headline="WhatsApp Authorization Request",
-            content_preview=payload['whatsapp_text'][:300] + "...",
-            status=wa_log_status
+    for role, name, email, token in targets:
+        payload = format_authorization_message(
+            meeting,
+            name,
+            role,
+            token,
+            base_url,
+            is_reschedule=is_reschedule
         )
-        results.append({'target': name, 'channel': 'WhatsApp', 'status': wa_log_status, 'detail': wa_status})
 
-        # 2. Gmail Dispatch
-        gm_success, gm_status = send_gmail_message(email, payload['email_subject'], payload['email_plain'], payload['email_html'])
-        gm_log_status = 'DELIVERED' if gm_success else ('NOT_CONFIGURED' if 'NOT_CONFIGURED' in gm_status else 'FAILED')
+        success, status_message = send_gmail_message(
+            email,
+            payload['email_subject'],
+            payload['email_plain'],
+            payload['email_html']
+        )
+
+        log_status = (
+            'DELIVERED' if success
+            else 'NOT_CONFIGURED' if 'NOT_CONFIGURED' in status_message
+            else 'FAILED'
+        )
+
         NotificationLog.objects.create(
             meeting=meeting,
             channel="EMAIL",
@@ -212,11 +229,18 @@ def send_authorization_requests_to_both(meeting, base_url="http://127.0.0.1:8000
             recipient_contact=email,
             subject_or_headline=payload['email_subject'],
             content_preview=payload['email_plain'][:300] + "...",
-            status=gm_log_status
+            status=log_status
         )
-        results.append({'target': name, 'channel': 'Gmail', 'status': gm_log_status, 'detail': gm_status})
+
+        results.append({
+            'target': name,
+            'channel': 'Gmail',
+            'status': log_status,
+            'detail': status_message
+        })
 
     return results
+
 
 
 def notify_other_participant(meeting, actor_role, actor_name, action, detail=""):
